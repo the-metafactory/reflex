@@ -14,7 +14,7 @@ import { EdgeHttpSource } from "./http";
 import { loadBlueprintsFromKV } from "./kv-blueprints";
 import type { ActivationBlueprint } from "../activation/types";
 
-const KEY_STARTUP_FAILURES = "startup:consecutiveFailures";
+export const KEY_STARTUP_FAILURES = "startup:consecutiveFailures";
 /** Longest wait between startup retries while the bus or another dependency is down. */
 export const MAX_STARTUP_RETRY_MS = 15 * 60_000;
 
@@ -77,8 +77,9 @@ interface Runtime {
 export class ReflexConsumer {
   private runtime: Runtime | null = null;
   private starting: Promise<Runtime> | null = null;
-  /** Blueprints loaded by a startup that failed later on, reused by the retry so a
-   *  bus outage costs no KV operations. Cleared once startup succeeds. */
+  /** Blueprints loaded by a startup that failed later on, reused by a retry in the
+   *  same instance. Eviction drops them, so the backoff in alarm() is what bounds
+   *  KV use during a long outage. Cleared once startup succeeds. */
   private pendingBlueprints: ActivationBlueprint[] | null = null;
 
   constructor(
@@ -187,6 +188,9 @@ export class ReflexConsumer {
 
     this.runtime = { store, repo, bus, pipeline, busSource, http, scheduler, heartbeat };
     this.pendingBlueprints = null;
+    await this.state.storage.delete(KEY_STARTUP_FAILURES).catch((error: unknown) => {
+      console.error(`[reflex-edge] clearing the startup failure count failed: ${(error as Error).message}`);
+    });
     return this.runtime;
   }
 
@@ -229,7 +233,6 @@ export class ReflexConsumer {
    * clock can never stop.
    */
   async alarm(): Promise<void> {
-    const wasRunning = this.runtime !== null;
     let runtime: Runtime;
     try {
       runtime = await this.ensureStarted();
@@ -243,7 +246,6 @@ export class ReflexConsumer {
       await this.state.storage.setAlarm(Date.now() + delay);
       return;
     }
-    if (!wasRunning) await this.state.storage.delete(KEY_STARTUP_FAILURES);
     try {
       const result = await runtime.heartbeat.onAlarm();
       if (result.errors.length > 0) {

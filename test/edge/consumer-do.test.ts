@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "bun:test";
-import { ReflexConsumer, startupRetryDelayMs, type ReflexEdgeEnv } from "../../src/edge/consumer-do";
+import { KEY_STARTUP_FAILURES, ReflexConsumer, startupRetryDelayMs, type ReflexEdgeEnv } from "../../src/edge/consumer-do";
 import type { DurableObjectState, KVNamespace } from "@cloudflare/workers-types";
 
 function consumer(timeout: string | undefined) {
@@ -71,7 +71,7 @@ describe("edge startup retry", () => {
     await consumer.alarm();
 
     expect({ lists, gets }).toEqual({ lists: 1, gets: 1 });
-    expect(stored.get("startup:consecutiveFailures")).toBe(3);
+    expect(stored.get(KEY_STARTUP_FAILURES)).toBe(3);
     expect(alarms.map((ms) => Math.round(ms / 1000))).toEqual([60, 120, 240]);
   });
 });
