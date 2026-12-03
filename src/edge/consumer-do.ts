@@ -12,6 +12,16 @@ import { EdgeHeartbeat, ALARM_PERIOD_MS } from "./heartbeat";
 import { D1Repository } from "../store/d1-repository";
 import { EdgeHttpSource } from "./http";
 import { loadBlueprintsFromKV } from "./kv-blueprints";
+import type { ActivationBlueprint } from "../activation/types";
+
+const KEY_STARTUP_FAILURES = "startup:consecutiveFailures";
+/** Longest wait between startup retries while the bus or another dependency is down. */
+export const MAX_STARTUP_RETRY_MS = 15 * 60_000;
+
+/** Retry delay after `failures` consecutive failed startups: 1, 2, 4, 8, then 15 minutes. */
+export function startupRetryDelayMs(failures: number): number {
+  return Math.min(ALARM_PERIOD_MS * 2 ** Math.max(0, failures - 1), MAX_STARTUP_RETRY_MS);
+}
 
 /** Bindings the reflex edge worker expects (wrangler.toml). */
 export interface ReflexEdgeEnv {
@@ -67,6 +77,9 @@ interface Runtime {
 export class ReflexConsumer {
   private runtime: Runtime | null = null;
   private starting: Promise<Runtime> | null = null;
+  /** Blueprints loaded by a startup that failed later on, reused by the retry so a
+   *  bus outage costs no KV operations. Cleared once startup succeeds. */
+  private pendingBlueprints: ActivationBlueprint[] | null = null;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -118,9 +131,6 @@ export class ReflexConsumer {
 
   private async start(): Promise<Runtime> {
     const cfg = this.cfg();
-    const store = new BlueprintStore(await loadBlueprintsFromKV(this.env.REFLEX_BLUEPRINTS));
-    const repo = new D1Repository(this.env.REFLEX_DB);
-
     // FAIL CLOSED (sage reflex#16 cycle-2 blocker): a missing secret must
     // never silently downgrade to an unauthenticated remote bus
     // connection — the same invariant the local daemon enforces via the
@@ -130,6 +140,10 @@ export class ReflexConsumer {
         "REFLEX_NATS_CREDS secret is required — provision the inline .creds content (wrangler secret put REFLEX_NATS_CREDS); there is no insecure mode on edge",
       );
     }
+    this.pendingBlueprints ??= await loadBlueprintsFromKV(this.env.REFLEX_BLUEPRINTS);
+    const store = new BlueprintStore(this.pendingBlueprints);
+    const repo = new D1Repository(this.env.REFLEX_DB);
+
     const transport = new ReflexWebSocketTransport({
       servers: this.env.REFLEX_NATS_WS_URL,
       name: `reflex-edge-${cfg.principal}`,
@@ -172,6 +186,7 @@ export class ReflexConsumer {
     await heartbeat.arm(); // start the heartbeat (schedule eval + KV refresh)
 
     this.runtime = { store, repo, bus, pipeline, busSource, http, scheduler, heartbeat };
+    this.pendingBlueprints = null;
     return this.runtime;
   }
 
@@ -208,13 +223,28 @@ export class ReflexConsumer {
   /**
    * Alarm = the scheduler heartbeat (F-002): evaluate due schedule blueprints
    * over (lastTick, now], refresh blueprints from KV on cadence, persist
-   * lastTick, and re-arm. EdgeHeartbeat.onAlarm re-arms in its own finally;
-   * the catch below covers a hard failure BEFORE the heartbeat runs (e.g.
-   * startup) so the clock can never stop.
+   * lastTick, and re-arm. EdgeHeartbeat.onAlarm re-arms in its own finally.
+   * A failed startup re-arms with backoff (startupRetryDelayMs), and the
+   * last catch covers a heartbeat failure before its own re-arm, so the
+   * clock can never stop.
    */
   async alarm(): Promise<void> {
+    const wasRunning = this.runtime !== null;
+    let runtime: Runtime;
     try {
-      const runtime = await this.ensureStarted();
+      runtime = await this.ensureStarted();
+    } catch (error) {
+      // Back off while startup keeps failing (e.g. the hub is unreachable), so a
+      // long outage does not retry, and log, every minute.
+      const failures = ((await this.state.storage.get<number>(KEY_STARTUP_FAILURES)) ?? 0) + 1;
+      await this.state.storage.put(KEY_STARTUP_FAILURES, failures);
+      const delay = startupRetryDelayMs(failures);
+      console.error(`[reflex-edge] startup failed (${failures} in a row, retrying in ${delay / 1000}s): ${(error as Error).message}`);
+      await this.state.storage.setAlarm(Date.now() + delay);
+      return;
+    }
+    if (!wasRunning) await this.state.storage.delete(KEY_STARTUP_FAILURES);
+    try {
       const result = await runtime.heartbeat.onAlarm();
       if (result.errors.length > 0) {
         console.warn(`[reflex-edge] schedule tick: ${result.errors.length} blueprint error(s): ${JSON.stringify(result.errors)}`);
